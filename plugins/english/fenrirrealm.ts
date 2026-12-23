@@ -977,7 +977,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   name = 'Fenrir Realm';
   icon = 'src/en/fenrirrealm/icon.png';
   site = 'https://fenrirealm.com';
-  version = '1.3.2';
+  version = '1.3.3';
   imageRequestInit?: Plugin.ImageRequestInit | undefined = undefined;
 
   private cachedReadToken: CachedReadToken | null = null;
@@ -1181,16 +1181,29 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     );
   }
 
-  private buildChapterHeaders(): Record<string, string> {
+  private buildBrowserHeaders(
+    refererUrl?: string,
+    extra?: Record<string, string>,
+  ): Record<string, string> {
     const headers: Record<string, string> = {
-      'Accept': 'application/json',
-      'X-Accepts-Encrypted-Content': '3',
+      'Referer': refererUrl || `${this.site}/`,
+      'Sec-Fetch-Site': 'same-origin',
+      'Sec-Fetch-Mode': 'cors',
+      'Sec-Fetch-Dest': 'empty',
+      ...extra,
     };
-    const activeToken = this.getActiveTokenValue();
-    if (activeToken) {
-      headers['Cookie'] = `fr_read=${activeToken}`;
+    const manualToken = this.readManualToken();
+    if (manualToken) {
+      headers['Cookie'] = `fr_read=${manualToken}`;
     }
     return headers;
+  }
+
+  private buildChapterHeaders(refererUrl?: string): Record<string, string> {
+    return this.buildBrowserHeaders(refererUrl, {
+      'Accept': 'application/json',
+      'X-Accepts-Encrypted-Content': '3',
+    });
   }
 
   private hasFetchViaWebview(): boolean {
@@ -1239,12 +1252,13 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   private async remintAndRefetch(
     apiUrl: string,
     remintTarget?: string | number | null,
+    refererUrl?: string,
   ): Promise<Response | null> {
-    if (!(await this.mintReadToken(remintTarget))) {
+    if (!(await this.mintReadToken(remintTarget, refererUrl))) {
       return null;
     }
     const retryRes = await fetchApi(apiUrl, {
-      headers: this.buildChapterHeaders(),
+      headers: this.buildChapterHeaders(refererUrl),
     });
     if (retryRes.status === 429) {
       throw this.createRateLimitedError();
@@ -1255,6 +1269,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
 
   private async mintReadToken(
     chapterTarget?: string | number | null,
+    refererUrl?: string,
   ): Promise<boolean> {
     this.lastMintRefusal = null;
     try {
@@ -1266,13 +1281,18 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       ) {
         payload.chapter_id = String(chapterTarget);
       }
-      const requestMint = async (cookieToken: string | null) => {
+      const requestMint = async (manualCookie: string | null) => {
         const headers: Record<string, string> = {
+          'Origin': this.site,
+          'Referer': refererUrl || `${this.site}/`,
+          'Sec-Fetch-Site': 'same-origin',
+          'Sec-Fetch-Mode': 'cors',
+          'Sec-Fetch-Dest': 'empty',
           'Content-Type': 'application/json',
           'Accept': 'application/json',
         };
-        if (cookieToken) {
-          headers['Cookie'] = `fr_read=${cookieToken}`;
+        if (manualCookie) {
+          headers['Cookie'] = `fr_read=${manualCookie}`;
         }
         const res = await fetchApi(`${this.site}/api/read-token`, {
           method: 'POST',
@@ -1291,9 +1311,9 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
           : null;
       };
 
-      const activeToken = this.getActiveTokenValue();
-      let data = await requestMint(activeToken);
-      if (!data && activeToken) {
+      const manualToken = this.readManualToken();
+      let data = await requestMint(manualToken || null);
+      if (!data && manualToken) {
         this.clearCachedReadToken();
         data = await requestMint(null);
       }
@@ -1332,18 +1352,15 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
 
   private async getReadToken(
     chapterId?: number | null,
+    refererUrl?: string,
   ): Promise<string | null> {
     const cached = this.getCachedReadToken(chapterId);
     if (cached !== null) return cached;
     if (this.readTokenGetUnsupported) return null;
     try {
-      const headers: Record<string, string> = {
+      const headers = this.buildBrowserHeaders(refererUrl, {
         'Accept': 'application/json',
-      };
-      const activeToken = this.getActiveTokenValue();
-      if (activeToken) {
-        headers['Cookie'] = `fr_read=${activeToken}`;
-      }
+      });
       const res = await fetchApi(`${this.site}/api/read-token`, {
         method: 'GET',
         headers,
@@ -1737,6 +1754,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   async parseChapter(chapterPath: string): Promise<string> {
     const [rawSlugPath, rawChapterId] = chapterPath.split('~~');
     const slugPath = normalizeSlugPath(rawSlugPath);
+    const chapterUrl = this.resolveUrl(chapterPath);
     const chapterId =
       rawChapterId && rawChapterId !== 'undefined' ? rawChapterId : undefined;
     this.lastMintRefusal = null;
@@ -1751,7 +1769,9 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     // On hosts like Kototoro v2.7.4, any 403 with a cf-ray header from /api/read-token
     // latches pendingFatalException and aborts the whole chapter load with
     // "Protected by CloudFlare" even if the browser cookie jar already has fr_read.
-    let res = await fetchApi(apiUrl, { headers: this.buildChapterHeaders() });
+    let res = await fetchApi(apiUrl, {
+      headers: this.buildChapterHeaders(chapterUrl),
+    });
 
     if (!res.ok && res.status === 404) {
       const novelSlug = slugPath.split('/')[0];
@@ -1777,7 +1797,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
           if (targetId) {
             apiUrl = `${this.site}/api/new/v2/chapters/${targetId}`;
             res = await fetchApi(apiUrl, {
-              headers: this.buildChapterHeaders(),
+              headers: this.buildChapterHeaders(chapterUrl),
             });
           }
         }
@@ -1798,7 +1818,11 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
         !initialMintRefused403 &&
         Date.now() >= this.mintCooldownUntil
       ) {
-        const retryRes = await this.remintAndRefetch(apiUrl, chapterId || null);
+        const retryRes = await this.remintAndRefetch(
+          apiUrl,
+          chapterId || null,
+          chapterUrl,
+        );
         if (retryRes) {
           res = retryRes;
         }
@@ -1845,7 +1869,11 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
             initialMintRefused403,
           )
         ) {
-          const retryRes = await this.remintAndRefetch(apiUrl, remintTarget);
+          const retryRes = await this.remintAndRefetch(
+            apiUrl,
+            remintTarget,
+            chapterUrl,
+          );
           if (retryRes?.ok) {
             json = await retryRes.json();
           }
@@ -1854,7 +1882,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
 
       if (json.content_format === 'encrypted') {
         const tokenCid = this.getChapterCid(json);
-        const token = await this.getReadToken(tokenCid);
+        const token = await this.getReadToken(tokenCid, chapterUrl);
         let decrypted = token ? this.decryptWithToken(json, token) : null;
 
         if (!decrypted) {
@@ -1866,12 +1894,19 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
               initialMintRefused403,
             )
           ) {
-            const retryRes = await this.remintAndRefetch(apiUrl, remintTarget);
+            const retryRes = await this.remintAndRefetch(
+              apiUrl,
+              remintTarget,
+              chapterUrl,
+            );
             if (retryRes?.ok) {
               const retryJson: APIChapterData = await retryRes.json();
               const retryCid = this.getChapterCid(retryJson);
               if (retryJson.content_format === 'encrypted') {
-                const freshToken = await this.getReadToken(retryCid);
+                const freshToken = await this.getReadToken(
+                  retryCid,
+                  chapterUrl,
+                );
                 decrypted = freshToken
                   ? this.decryptWithToken(retryJson, freshToken)
                   : null;
