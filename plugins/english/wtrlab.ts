@@ -84,7 +84,7 @@ class WTRLAB implements Plugin.PluginBase {
   id = 'WTRLAB';
   name = 'WTR-LAB';
   site = 'https://wtr-lab.com/';
-  version = '1.2.7';
+  version = '1.3.0';
   icon = 'src/en/wtrlab/icon.png';
   sourceLang = 'en/';
   baggage = '';
@@ -130,7 +130,71 @@ class WTRLAB implements Plugin.PluginBase {
       label: 'Show which translation was used at the top of each chapter',
       type: 'Switch',
     },
+    showAdult: {
+      value: false,
+      label: 'Show adult / 18+ novels',
+      type: 'Switch',
+    },
+    showImages: {
+      value: true,
+      label: 'Show chapter illustrations',
+      type: 'Switch',
+    },
+    applyGlossary: {
+      value: true,
+      label: 'Apply WTR-LAB glossary terms',
+      type: 'Switch',
+    },
   };
+
+  private readSwitch(key: string, defaultValue: boolean): boolean {
+    const val = storage.get(key);
+    if (val === undefined || val === null || val === '') return defaultValue;
+    return Boolean(val);
+  }
+
+  /**
+   * Normalize ExcludableCheckboxGroup payloads across LNReader and
+   * Kototoro 2.7.4 (which sends a single selected tag as a plain string).
+   */
+  private extractExcludableFilter(raw: unknown): {
+    include: string[];
+    exclude: string[];
+  } {
+    const value =
+      raw && typeof raw === 'object' && 'value' in raw
+        ? (raw as { value: unknown }).value
+        : raw;
+    if (typeof value === 'string' && value.trim()) {
+      const v = value.trim();
+      return v.startsWith('-')
+        ? { include: [], exclude: [v.substring(1)] }
+        : { include: [v], exclude: [] };
+    }
+    if (Array.isArray(value)) {
+      const include: string[] = [];
+      const exclude: string[] = [];
+      for (const entry of value) {
+        if (typeof entry !== 'string' || !entry.trim()) continue;
+        const v = entry.trim();
+        if (v.startsWith('-')) exclude.push(v.substring(1));
+        else include.push(v);
+      }
+      return { include, exclude };
+    }
+    if (value && typeof value === 'object') {
+      const obj = value as { include?: unknown; exclude?: unknown };
+      return {
+        include: Array.isArray(obj.include)
+          ? obj.include.filter((v): v is string => typeof v === 'string')
+          : [],
+        exclude: Array.isArray(obj.exclude)
+          ? obj.exclude.filter((v): v is string => typeof v === 'string')
+          : [],
+      };
+    }
+    return { include: [], exclude: [] };
+  }
 
   /** Full Cookie header value supplied by the user in plugin settings. */
   get sessionCookie(): string {
@@ -477,26 +541,32 @@ class WTRLAB implements Plugin.PluginBase {
       params.append('text', filters.search.value);
     }
 
-    if (
-      filters.genres.value?.include &&
-      filters.genres.value.include.length > 0
-    ) {
-      params.append('gi', filters.genres.value.include.join(','));
+    const showAdult = this.readSwitch('showAdult', false);
+    const adultGenreIds = ['2', '6', '17', '31']; // Adult, Ecchi, Mature, Smut
+    const genres = this.extractExcludableFilter(filters.genres);
+    if (genres.include.length > 0) {
+      params.append('gi', genres.include.join(','));
       params.append('gc', filters.genre_operator.value);
     }
-    if (
-      filters.genres.value?.exclude &&
-      filters.genres.value.exclude.length > 0
-    ) {
-      params.append('ge', filters.genres.value.exclude.join(','));
+    const genreExcludes = genres.exclude.slice();
+    if (!showAdult) {
+      for (const id of adultGenreIds) {
+        if (!genres.include.includes(id) && !genreExcludes.includes(id)) {
+          genreExcludes.push(id);
+        }
+      }
+    }
+    if (genreExcludes.length > 0) {
+      params.append('ge', genreExcludes.join(','));
     }
 
-    if (filters.tags.value?.include && filters.tags.value.include.length > 0) {
-      params.append('ti', filters.tags.value.include.join(','));
+    const tags = this.extractExcludableFilter(filters.tags);
+    if (tags.include.length > 0) {
+      params.append('ti', tags.include.join(','));
       params.append('tc', filters.tag_operator.value);
     }
-    if (filters.tags.value?.exclude && filters.tags.value.exclude.length > 0) {
-      params.append('te', filters.tags.value.exclude.join(','));
+    if (tags.exclude.length > 0) {
+      params.append('te', tags.exclude.join(','));
     }
 
     if (filters.folders.value) {
@@ -1085,10 +1155,14 @@ class WTRLAB implements Plugin.PluginBase {
       throw new Error(errorMsg);
     }
 
+    const applyGlossary = this.readSwitch('applyGlossary', true);
+    const showImages = this.readSwitch('showImages', true);
     let chapterContent: string | string[] | { error: string } = content.body;
     const chapterGlossary: ChapterContent['glossary_data'] | undefined =
       content.glossary_data;
-    const dictionary = chapterGlossary?.terms?.map(t => t[0]) || [];
+    const dictionary = applyGlossary
+      ? chapterGlossary?.terms?.map(t => t[0]) || []
+      : [];
 
     let chapterTitle: string | undefined =
       parsedJson?.chapter?.title || content.title;
@@ -1104,7 +1178,7 @@ class WTRLAB implements Plugin.PluginBase {
 
     let htmlString = '';
     if (chapterTitle) {
-      htmlString += `<h3>${chapterTitle}</h3>`;
+      htmlString += `<h3>${chapterTitle}</h3><br/>`;
     }
 
     if (
@@ -1145,11 +1219,13 @@ class WTRLAB implements Plugin.PluginBase {
       )}</small></p>`;
     }
 
-    const images: string[] = Array.isArray(content.images)
-      ? content.images
-      : Array.isArray(parsedJson?.images)
-        ? parsedJson.images
-        : [];
+    const images: string[] = showImages
+      ? Array.isArray(content.images)
+        ? content.images
+        : Array.isArray(parsedJson?.images)
+          ? parsedJson.images
+          : []
+      : [];
     let imageIndex = 0;
 
     const resolveImageUrl = (imgUrl: string): string => {
@@ -1190,12 +1266,12 @@ class WTRLAB implements Plugin.PluginBase {
         for (const part of parts) {
           if (/^\[\s*image\s*\]$/i.test(part.trim())) {
             const nextImg = images[imageIndex++];
-            if (nextImg) {
+            if (showImages && nextImg) {
               paragraphHtml += `<img src="${escapeAttr(
                 resolveImageUrl(nextImg),
               )}" />`;
               hasBody = true;
-            } else {
+            } else if (showImages) {
               paragraphHtml += '[image]';
               hasBody = true;
             }

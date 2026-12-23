@@ -6,16 +6,80 @@ import { storage } from '@libs/storage';
 
 const API = 'https://api.wetriedtls.com';
 
+const ADULT_TAG_IDS = new Set([22, 23, 28]); // Adult, Ecchi, Mature
+const ADULT_TAG_NAMES = new Set(['adult', 'ecchi', 'mature', 'smut', '18+']);
+
+const TAG_FILTER_OPTIONS = [
+  { label: 'Action', value: '13' },
+  { label: 'Adventure', value: '14' },
+  { label: 'Comedy', value: '15' },
+  { label: 'Cultivation', value: '58' },
+  { label: 'Demons', value: '61' },
+  { label: 'Drama', value: '16' },
+  { label: 'Fantasy', value: '17' },
+  { label: 'Gender Bender', value: '24' },
+  { label: 'Harem', value: '25' },
+  { label: 'Historical', value: '26' },
+  { label: 'Horror', value: '6' },
+  { label: 'Josei', value: '27' },
+  { label: 'Martial Arts', value: '20' },
+  { label: 'Mecha', value: '29' },
+  { label: 'Mystery', value: '30' },
+  { label: 'Psychological', value: '18' },
+  { label: 'Regression', value: '21' },
+  { label: 'Romance', value: '31' },
+  { label: 'Sci-Fi', value: '8' },
+  { label: 'Seinen', value: '33' },
+  { label: 'Tragedy', value: '19' },
+  { label: 'Transmigration', value: '115' },
+  { label: 'Xianxia', value: '43' },
+];
+
+function readSwitch(key: string, defaultValue: boolean): boolean {
+  const val = storage.get(key);
+  if (val === undefined || val === null || val === '') return defaultValue;
+  return Boolean(val);
+}
+
 /**
- * Build the catalog browse URL for a page. The API honors the `status`
- * query param (Ongoing / Completed / Dropped / Canceled) but ignores
- * `tags` and `sort` params, so status is the only exposed filter.
- * 'all' (or empty) means no status filtering.
+ * Build the catalog browse URL for a page. Verified live against
+ * api.wetriedtls.com: supports `adult`, `series_type`, `status`, `orderBy`,
+ * `order`, and `tags_ids=[...]`.
  */
-function catalogUrl(pageNo: number, status?: string): string {
-  let url = API + '/query?adult=true&query_string=&page=' + pageNo;
-  const s = (status || '').trim();
+function catalogUrl(
+  pageNo: number,
+  options: {
+    status?: string;
+    orderBy?: string;
+    tagIds?: string[];
+    showAdult: boolean;
+    novelsOnly: boolean;
+  },
+): string {
+  const orderBy = (options.orderBy || 'latest').trim() || 'latest';
+  const order =
+    orderBy === 'title' || orderBy === 'chapters_asc' ? 'asc' : 'desc';
+  let url =
+    API +
+    '/query?adult=' +
+    (options.showAdult ? 'true' : 'false') +
+    '&query_string=&page=' +
+    pageNo +
+    '&orderBy=' +
+    encodeURIComponent(orderBy) +
+    '&order=' +
+    order;
+  if (options.novelsOnly) {
+    url += '&series_type=Novel';
+  }
+  const s = (options.status || '').trim();
   if (s && s !== 'all') url += '&status=' + encodeURIComponent(s);
+  const tagIds = (options.tagIds || [])
+    .map(t => parseInt(t, 10))
+    .filter(n => !isNaN(n) && n > 0);
+  if (tagIds.length > 0) {
+    url += '&tags_ids=' + encodeURIComponent('[' + tagIds.join(',') + ']');
+  }
   return url;
 }
 const SITE = 'https://wetriedtls.com';
@@ -34,6 +98,8 @@ type NovelDetails = {
   status: string;
   cover: string;
   summary: string;
+  releaseSchedule: string;
+  alternativeNames: string;
 };
 
 type ChapterInfo = {
@@ -245,7 +311,21 @@ function sanitizeHtml(html: string): string {
 }
 
 /** Parse the /query API response (catalog + search share the shape). */
-function parseQueryResults(jsonText: string): {
+function hasAdultTag(item: Record<string, unknown>): boolean {
+  const tags = Array.isArray(item.tags) ? item.tags : [];
+  for (const t of tags) {
+    if (!isRecord(t)) continue;
+    if (typeof t.id === 'number' && ADULT_TAG_IDS.has(t.id)) return true;
+    const name = str(t.name).trim().toLowerCase();
+    if (name && ADULT_TAG_NAMES.has(name)) return true;
+  }
+  return false;
+}
+
+function parseQueryResults(
+  jsonText: string,
+  options: { showAdult: boolean; novelsOnly: boolean; allowAdultTag?: boolean },
+): {
   items: NovelCard[];
   lastPage: number;
 } {
@@ -259,7 +339,10 @@ function parseQueryResults(jsonText: string): {
     const data = Array.isArray(root.data) ? root.data : [];
     for (const it of data) {
       if (!isRecord(it)) continue;
-      if (it.series_type && it.series_type !== 'Novel') continue;
+      if (options.novelsOnly && it.series_type && it.series_type !== 'Novel')
+        continue;
+      if (!options.showAdult && !options.allowAdultTag && hasAdultTag(it))
+        continue;
       const slug = str(it.series_slug).trim();
       const title = str(it.title).trim();
       if (!slug || !title) continue;
@@ -288,6 +371,8 @@ function parseSeriesDetail(jsonText: string): NovelDetails | null {
     status: str(s.status),
     cover: str(s.thumbnail),
     summary: stripHtml(str(s.description)),
+    releaseSchedule: decodeEntities(str(s.release_schedule)).trim(),
+    alternativeNames: decodeEntities(str(s.alternative_names)).trim(),
   };
 }
 
@@ -402,6 +487,7 @@ type ChapterContentResult =
 function parseChapterContent(
   html: string,
   knownTitles?: string[],
+  stripPromo = true,
 ): ChapterContentResult {
   if (/this chapter is premium!/i.test(html)) return { status: 'premium' };
   // Only the real <title> element counts for the 404 check: Next.js flight
@@ -479,7 +565,9 @@ function parseChapterContent(
   let start = 0;
   let end = blocks.length;
   const isEdgeJunk = (p: string) =>
-    isPromoParagraph(p) || isCreditLine(p) || isTitleRepeat(p, knownTitles);
+    stripPromo
+      ? isPromoParagraph(p) || isCreditLine(p) || isTitleRepeat(p, knownTitles)
+      : isTitleRepeat(p, knownTitles);
   while (start < end && isEdgeJunk(blocks[start])) start++;
   while (end > start && isEdgeJunk(blocks[end - 1])) end--;
   const cleaned = blocks.slice(start, end).join('\n');
@@ -501,15 +589,24 @@ function mapStatus(s: string): string {
 }
 
 // --- Catalog filters ----------------------------------------------------
-// The API honors `status` but ignores `tags` and `sort`, so the filter
-// menu offers status only.
+const ORDER_BY_OPTIONS = [
+  { label: 'Latest Update', value: 'latest' },
+  { label: 'Most Viewed', value: 'total_views' },
+  { label: 'Top Rated', value: 'rating' },
+  { label: 'Most Chapters', value: 'chapters_desc' },
+  { label: 'Fewest Chapters', value: 'chapters_asc' },
+  { label: 'Recently Added', value: 'created_at' },
+  { label: 'Recently Updated', value: 'updated_at' },
+  { label: 'Title (A-Z)', value: 'title' },
+];
+
 const STATUS_FILTER_OPTIONS = [
   { label: 'All', value: 'all' },
   { label: 'Ongoing', value: 'Ongoing' },
   { label: 'Completed', value: 'Completed' },
   { label: 'Dropped', value: 'Dropped' },
   { label: 'Canceled', value: 'Canceled' },
-] as const;
+];
 
 /**
  * Pull a plain string value out of the app's filter payload, which may be
@@ -524,17 +621,54 @@ function extractFilterValue(filters: unknown, key: string): string {
   return typeof v === 'string' ? v : '';
 }
 
+/**
+ * Normalize CheckboxGroup payloads across LNReader and Kototoro 2.7.4
+ * (which sends a single selected tag as a plain string).
+ */
+function extractCheckboxValues(filters: unknown, key: string): string[] {
+  if (!filters || typeof filters !== 'object') return [];
+  const f = (filters as Record<string, unknown>)[key];
+  if (f === null || f === undefined) return [];
+  const v =
+    typeof f === 'object' && 'value' in f ? (f as { value: unknown }).value : f;
+  if (typeof v === 'string' && v.trim()) return [v.trim()];
+  if (Array.isArray(v)) {
+    return v.filter((x): x is string => typeof x === 'string' && !!x.trim());
+  }
+  return [];
+}
+
 class WeTriedTLS implements Plugin.PluginBase {
   id = 'wetriedtls';
   name = 'We Tried TLS';
   icon = 'src/en/wetriedtls/icon.png';
   site = SITE;
-  version = '1.1.0';
+  version = '1.2.0';
 
   pluginSettings = {
     hideLocked: {
       value: false,
       label: 'Hide locked chapters',
+      type: 'Switch',
+    },
+    showAdult: {
+      value: false,
+      label: 'Show adult (18+) series',
+      type: 'Switch',
+    },
+    novelsOnly: {
+      value: true,
+      label: 'Novels only (hide comics/manhwa)',
+      type: 'Switch',
+    },
+    stripPromo: {
+      value: true,
+      label: 'Remove promotional notices and credits from chapters',
+      type: 'Switch',
+    },
+    showNovelInfo: {
+      value: true,
+      label: 'Show novel metadata (release schedule, alt titles)',
       type: 'Switch',
     },
   };
@@ -546,20 +680,53 @@ class WeTriedTLS implements Plugin.PluginBase {
   private chapterTitles: Record<string, string[]> = {};
 
   filters = {
+    orderBy: {
+      type: FilterTypes.Picker,
+      label: 'Sort By',
+      value: 'latest',
+      options: ORDER_BY_OPTIONS,
+    },
     status: {
       type: FilterTypes.Picker,
       label: 'Status',
       value: 'all',
       options: STATUS_FILTER_OPTIONS,
     },
+    tags: {
+      type: FilterTypes.CheckboxGroup,
+      label: 'Tags',
+      value: [],
+      options: TAG_FILTER_OPTIONS,
+    },
   } satisfies Filters;
 
   async popularNovels(
     pageNo: number,
-    { filters }: Plugin.PopularNovelsOptions<typeof this.filters>,
+    {
+      filters,
+      showLatestNovels,
+    }: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
+    const showAdult = readSwitch('showAdult', false);
+    const novelsOnly = readSwitch('novelsOnly', true);
+    const orderBy = showLatestNovels
+      ? 'latest'
+      : extractFilterValue(filters, 'orderBy') || 'latest';
     const status = extractFilterValue(filters, 'status');
-    const page = parseQueryResults(await fetchText(catalogUrl(pageNo, status)));
+    const tagIds = extractCheckboxValues(filters, 'tags');
+    const allowAdultTag = tagIds.some(t => ADULT_TAG_IDS.has(parseInt(t, 10)));
+    const url = catalogUrl(pageNo, {
+      status,
+      orderBy,
+      tagIds,
+      showAdult,
+      novelsOnly,
+    });
+    const page = parseQueryResults(await fetchText(url), {
+      showAdult,
+      novelsOnly,
+      allowAdultTag,
+    });
     if (pageNo > page.lastPage) return [];
     return page.items.map(n => ({
       name: n.title,
@@ -665,6 +832,19 @@ class WeTriedTLS implements Plugin.PluginBase {
     if (detail.author) novel.author = detail.author;
     if (detail.genres.length) novel.genres = detail.genres.join(', ');
     if (detail.summary) novel.summary = detail.summary;
+    if (readSwitch('showNovelInfo', true)) {
+      const info: { label: string; value: string }[] = [];
+      if (detail.releaseSchedule) {
+        info.push({ label: 'Schedule', value: detail.releaseSchedule });
+      }
+      if (detail.alternativeNames) {
+        info.push({ label: 'Alt Names', value: detail.alternativeNames });
+      }
+      if (chapters.length > 0) {
+        info.push({ label: 'Chapters', value: String(chapters.length) });
+      }
+      if (info.length) novel.info = info;
+    }
     novel.chapters = chapters;
     return novel;
   }
@@ -673,6 +853,7 @@ class WeTriedTLS implements Plugin.PluginBase {
     const result = parseChapterContent(
       await fetchText(SITE + '/series/' + chapterPath),
       this.chapterTitles[chapterPath],
+      readSwitch('stripPromo', true),
     );
     if (result.status === 'ok') return result.html;
     if (result.status === 'premium') {
@@ -698,14 +879,20 @@ class WeTriedTLS implements Plugin.PluginBase {
     searchTerm: string,
     pageNo: number,
   ): Promise<Plugin.NovelItem[]> {
+    const showAdult = readSwitch('showAdult', false);
+    const novelsOnly = readSwitch('novelsOnly', true);
     const page = parseQueryResults(
       await fetchText(
         API +
-          '/query?adult=true&query_string=' +
+          '/query?adult=' +
+          (showAdult ? 'true' : 'false') +
+          (novelsOnly ? '&series_type=Novel' : '') +
+          '&query_string=' +
           encodeURIComponent(searchTerm) +
           '&page=' +
           pageNo,
       ),
+      { showAdult, novelsOnly },
     );
     if (pageNo > page.lastPage) return [];
     return page.items.map(n => ({
@@ -715,8 +902,7 @@ class WeTriedTLS implements Plugin.PluginBase {
     }));
   }
 
-  resolveUrl = (path: string, _isNovel?: boolean): string =>
-    SITE + '/series/' + path;
+  resolveUrl = (path: string): string => SITE + '/series/' + path;
 }
 
 export default new WeTriedTLS();

@@ -2,13 +2,68 @@ import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import { NovelStatus } from '@libs/novelStatus';
+import { storage } from '@libs/storage';
 
-async function fetchJson<T = any>(url: string, context: string): Promise<T> {
+type ChikariNamedItem = {
+  name?: string;
+};
+
+type ChikariTagItem = {
+  name?: string;
+  is_spoiler?: boolean;
+};
+
+type ChikariSeriesItem = {
+  title: string;
+  slug: string;
+  cover_url: string;
+  is_nsfw?: boolean;
+};
+
+type ChikariSeriesResponse = {
+  items?: ChikariSeriesItem[];
+};
+
+type ChikariNovelDetail = {
+  title?: string;
+  cover_url?: string;
+  description?: string;
+  status?: string;
+  authors?: ChikariNamedItem[];
+  genres?: ChikariNamedItem[];
+  tags?: ChikariTagItem[];
+  rating?: number;
+  rating_count?: number;
+  views?: number;
+  chapter_count?: number;
+  year?: number;
+};
+
+type ChikariChapterItem = {
+  title?: string;
+  number: number;
+  created_at?: string;
+};
+
+type ChikariChaptersResponse = {
+  items?: ChikariChapterItem[];
+};
+
+type ChikariChapterReadResponse = {
+  body?: string;
+};
+
+async function fetchJson<T = unknown>(
+  url: string,
+  context: string,
+): Promise<T> {
   const response = await fetchApi(url);
   if (!response.ok) {
-    throw new Error(
+    const err = new Error(
       `Failed to fetch ${context}: ${response.status} ${response.statusText}`,
-    );
+    ) as Error & { status?: number };
+    err.status = response.status;
+    throw err;
   }
   const text = await response.text();
   try {
@@ -21,13 +76,72 @@ async function fetchJson<T = any>(url: string, context: string): Promise<T> {
   }
 }
 
+function readSwitch(key: string, defaultValue: boolean): boolean {
+  const val = storage.get(key);
+  if (val === undefined || val === null || val === '') return defaultValue;
+  return Boolean(val);
+}
+
+function extractPicker(
+  filters: unknown,
+  key: string,
+  fallback: string,
+): string {
+  if (!filters || typeof filters !== 'object') return fallback;
+  const raw = (filters as Record<string, unknown>)[key];
+  if (raw === null || raw === undefined) return fallback;
+  const value =
+    typeof raw === 'object' && 'value' in raw
+      ? (raw as { value: unknown }).value
+      : raw;
+  return typeof value === 'string' ? value.trim() : fallback;
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function formatCompactNumber(n: number): string {
+  if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'K';
+  return String(n);
+}
+
+function mapStatus(raw: string): string {
+  const s = (raw || '').toLowerCase();
+  if (s === 'releasing' || s === 'ongoing') return NovelStatus.Ongoing;
+  if (s === 'completed' || s === 'finished') return NovelStatus.Completed;
+  if (s === 'hiatus' || s === 'on_hiatus') return NovelStatus.OnHiatus;
+  if (s === 'cancelled' || s === 'canceled' || s === 'dropped')
+    return NovelStatus.Cancelled;
+  return NovelStatus.Unknown;
+}
+
 class ChikariPlugin implements Plugin.PluginBase {
   id = 'chikari';
   name = 'Chikari';
   icon = 'src/en/chikari/icon.png';
   site = 'https://chikari.moe';
-  version = '1.0.3';
+  version = '1.1.0';
   imageRequestInit?: Plugin.ImageRequestInit | undefined = undefined;
+
+  pluginSettings = {
+    showAdult: {
+      value: false,
+      label: 'Show NSFW / 18+ novels',
+      type: 'Switch',
+    },
+    showSpoilerTags: {
+      value: false,
+      label: 'Show spoiler tags in genres',
+      type: 'Switch',
+    },
+    showStats: {
+      value: true,
+      label: 'Show novel statistics (rating, views, chapters)',
+      type: 'Switch',
+    },
+  };
 
   // Define the filters for the app's filter menu
   filters = {
@@ -42,6 +156,18 @@ class ChikariPlugin implements Plugin.PluginBase {
         { label: 'Recently Updated', value: 'updated' },
         { label: 'Recently Added', value: 'added' },
         { label: 'Most Bookmarked', value: 'most_bookmarked' },
+      ],
+    },
+    status: {
+      type: FilterTypes.Picker,
+      label: 'Status',
+      value: '',
+      options: [
+        { label: 'All', value: '' },
+        { label: 'Releasing', value: 'releasing' },
+        { label: 'Completed', value: 'completed' },
+        { label: 'Hiatus', value: 'hiatus' },
+        { label: 'Cancelled', value: 'cancelled' },
       ],
     },
     genres: {
@@ -95,64 +221,74 @@ class ChikariPlugin implements Plugin.PluginBase {
   ): Promise<Plugin.NovelItem[]> {
     const limit = 60;
     const offset = (pageNo - 1) * limit;
+    const showAdult = readSwitch('showAdult', false);
 
-    let sort = 'popular';
-    let genreQuery = '';
+    const sort = showLatestNovels
+      ? 'updated'
+      : extractPicker(filters, 'sort', 'popular') || 'popular';
+    const status = extractPicker(filters, 'status', '');
 
-    if (showLatestNovels) {
-      sort = 'updated';
-    } else if (filters && filters.sort) {
-      // Safely extract string value if wrapped in an object ({ type, value })
-      sort =
-        typeof filters.sort === 'object' ? filters.sort.value : filters.sort;
-    }
+    const include: string[] = [];
+    const exclude: string[] = [];
 
-    // Safely extract the genres payload
+    // Safely extract the genres payload (supports LNReader object/array and
+    // Kototoro 2.7.4 plain string payloads).
     const genresFilter = filters?.genres;
     const genreValues =
-      typeof genresFilter === 'object' && 'value' in genresFilter
+      genresFilter &&
+      typeof genresFilter === 'object' &&
+      'value' in genresFilter
         ? genresFilter.value
         : genresFilter;
 
-    if (genreValues) {
-      // 1. If passed as an Array
-      if (Array.isArray(genreValues)) {
-        genreValues.forEach((genre: string) => {
-          if (genre.startsWith('-')) {
-            genreQuery += `&genre_exclude=${genre.substring(1)}`;
-          } else {
-            genreQuery += `&genre=${genre}`;
-          }
-        });
+    if (typeof genreValues === 'string' && genreValues.trim()) {
+      const g = genreValues.trim();
+      if (g.startsWith('-')) exclude.push(g.substring(1));
+      else include.push(g);
+    } else if (Array.isArray(genreValues)) {
+      genreValues.forEach((genre: string) => {
+        if (genre.startsWith('-')) exclude.push(genre.substring(1));
+        else include.push(genre);
+      });
+    } else if (genreValues && typeof genreValues === 'object') {
+      if (Array.isArray(genreValues.include)) {
+        include.push(...genreValues.include);
       }
-      // 2. If passed as an Object ({ include: [], exclude: [] })
-      else if (typeof genreValues === 'object') {
-        if (Array.isArray(genreValues.include)) {
-          genreValues.include.forEach((genre: string) => {
-            genreQuery += `&genre=${genre}`;
-          });
-        }
-        if (Array.isArray(genreValues.exclude)) {
-          genreValues.exclude.forEach((genre: string) => {
-            genreQuery += `&genre_exclude=${genre}`;
-          });
+      if (Array.isArray(genreValues.exclude)) {
+        exclude.push(...genreValues.exclude);
+      }
+    }
+
+    if (!showAdult) {
+      for (const adultGenre of ['ecchi', 'mature']) {
+        if (!include.includes(adultGenre) && !exclude.includes(adultGenre)) {
+          exclude.push(adultGenre);
         }
       }
     }
 
-    const url = `${this.site}/api/series?type=novel&sort=${sort}${genreQuery}&limit=${limit}&offset=${offset}`;
+    let genreQuery = '';
+    include.forEach(g => {
+      genreQuery += `&genre=${encodeURIComponent(g)}`;
+    });
+    exclude.forEach(g => {
+      genreQuery += `&genre_exclude=${encodeURIComponent(g)}`;
+    });
 
-    // console.log('Fetching URL:', url);
+    const statusQuery = status ? `&status=${encodeURIComponent(status)}` : '';
+    const url = `${this.site}/api/series?type=novel&sort=${encodeURIComponent(sort)}${statusQuery}${genreQuery}&limit=${limit}&offset=${offset}`;
 
-    const json = await fetchJson(url, 'popular novels');
+    const json = await fetchJson<ChikariSeriesResponse>(url, 'popular novels');
 
-    const novels: Plugin.NovelItem[] = (json.items || []).map((item: any) => ({
+    const items = (json.items || []).filter(
+      item => showAdult || item.is_nsfw !== true,
+    );
+
+    return items.map(item => ({
       name: item.title,
       path: item.slug,
       cover: item.cover_url,
     }));
-
-    return novels;
   }
 
   async searchNovels(
@@ -161,33 +297,57 @@ class ChikariPlugin implements Plugin.PluginBase {
   ): Promise<Plugin.NovelItem[]> {
     const limit = 36;
     const offset = (pageNo - 1) * limit;
+    const showAdult = readSwitch('showAdult', false);
     const url = `${this.site}/api/series?type=novel&sort=popular&q=${encodeURIComponent(searchTerm)}&limit=${limit}&offset=${offset}`;
 
-    const json = await fetchJson(url, 'search novels');
+    const json = await fetchJson<ChikariSeriesResponse>(url, 'search novels');
 
-    const novels: Plugin.NovelItem[] = (json.items || []).map((item: any) => ({
+    const items = (json.items || []).filter(
+      item => showAdult || item.is_nsfw !== true,
+    );
+
+    return items.map(item => ({
       name: item.title,
       path: item.slug,
       cover: item.cover_url,
     }));
-
-    return novels;
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const detailUrl = `${this.site}/api/novels/${novelPath}`;
-    const detailJson = await fetchJson(detailUrl, 'novel details');
+    const detailJson = await fetchJson<ChikariNovelDetail>(
+      detailUrl,
+      'novel details',
+    );
 
     const authorName =
       detailJson.authors && detailJson.authors.length > 0
-        ? detailJson.authors.map((a: any) => a.name).join(', ')
+        ? detailJson.authors.map(a => a.name).join(', ')
         : 'Unknown';
 
-    // Parse the genres array into a comma-separated string
-    const genres =
-      detailJson.genres && detailJson.genres.length > 0
-        ? detailJson.genres.map((g: any) => g.name).join(', ')
-        : '';
+    const showSpoilerTags = readSwitch('showSpoilerTags', false);
+    const combinedGenres: string[] = [];
+    const seen = new Set<string>();
+    const addUnique = (name: unknown) => {
+      if (typeof name !== 'string') return;
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        combinedGenres.push(trimmed);
+      }
+    };
+
+    if (Array.isArray(detailJson.genres)) {
+      detailJson.genres.forEach(g => addUnique(g?.name));
+    }
+    if (Array.isArray(detailJson.tags)) {
+      detailJson.tags.forEach(t => {
+        if (!showSpoilerTags && t?.is_spoiler === true) return;
+        addUnique(t?.name);
+      });
+    }
 
     const novel: Plugin.SourceNovel = {
       path: novelPath,
@@ -195,12 +355,45 @@ class ChikariPlugin implements Plugin.PluginBase {
       cover: detailJson.cover_url,
       author: authorName,
       summary: detailJson.description || '',
-      genres: genres, // Handled here!
-      status:
-        detailJson.status === 'releasing'
-          ? NovelStatus.Ongoing
-          : NovelStatus.Completed,
+      genres: combinedGenres.join(', '),
+      status: mapStatus(detailJson.status || ''),
     };
+
+    if (readSwitch('showStats', true)) {
+      if (typeof detailJson.rating === 'number' && detailJson.rating > 0) {
+        // Chikari ratings are out of 10 or 5; normalize cleanly if > 5.
+        novel.rating =
+          detailJson.rating > 5
+            ? Math.round((detailJson.rating / 2) * 100) / 100
+            : detailJson.rating;
+      }
+      if (
+        typeof detailJson.rating_count === 'number' &&
+        detailJson.rating_count > 0
+      ) {
+        novel.ratingCount = detailJson.rating_count;
+      }
+      const info: { label: string; value: string }[] = [];
+      if (typeof detailJson.views === 'number' && detailJson.views > 0) {
+        info.push({
+          label: 'Views',
+          value: formatCompactNumber(detailJson.views),
+        });
+      }
+      if (
+        typeof detailJson.chapter_count === 'number' &&
+        detailJson.chapter_count > 0
+      ) {
+        info.push({
+          label: 'Chapters',
+          value: String(detailJson.chapter_count),
+        });
+      }
+      if (typeof detailJson.year === 'number' && detailJson.year > 0) {
+        info.push({ label: 'Year', value: String(detailJson.year) });
+      }
+      if (info.length) novel.info = info;
+    }
 
     const chapters: Plugin.ChapterItem[] = [];
 
@@ -210,7 +403,10 @@ class ChikariPlugin implements Plugin.PluginBase {
 
     while (hasMoreChapters) {
       const chaptersUrl = `${this.site}/api/novels/${novelPath}/chapters?order=asc&limit=${limit}&offset=${offset}`;
-      const chaptersJson = await fetchJson(chaptersUrl, 'chapters');
+      const chaptersJson = await fetchJson<ChikariChaptersResponse>(
+        chaptersUrl,
+        'chapters',
+      );
 
       const fetchedChapters = chaptersJson.items;
 
@@ -219,7 +415,7 @@ class ChikariPlugin implements Plugin.PluginBase {
         break;
       }
 
-      fetchedChapters.forEach((ch: any) => {
+      fetchedChapters.forEach(ch => {
         chapters.push({
           name: ch.title || `Chapter ${ch.number}`,
           path: `api/novels/${novelPath}/chapters/${ch.number}/read`,
@@ -242,17 +438,16 @@ class ChikariPlugin implements Plugin.PluginBase {
   async parseChapter(chapterPath: string): Promise<string> {
     const url = `${this.site}/${chapterPath}`;
 
-    const json = await fetchJson(url, 'chapter');
+    const json = await fetchJson<ChikariChapterReadResponse>(url, 'chapter');
 
-    const rawText = json.body || '';
+    const rawText = String(json.body || '');
 
-    const chapterHtml = rawText
+    return rawText
       .split('\n')
-      .map((paragraph: string) => `<p>${paragraph.trim()}</p>`)
-      .filter((paragraph: string) => paragraph !== '<p></p>')
+      .map((paragraph: string) => paragraph.trim())
+      .filter((paragraph: string) => paragraph.length > 0)
+      .map((paragraph: string) => `<p>${escapeHtml(paragraph)}</p>`)
       .join('');
-
-    return chapterHtml;
   }
 
   resolveUrl = (path: string, isNovel?: boolean) => {

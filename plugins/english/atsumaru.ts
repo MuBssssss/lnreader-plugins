@@ -1,23 +1,23 @@
 import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
+import { Filters, FilterTypes } from '@libs/filterInputs';
 import { NovelStatus } from '@libs/novelStatus';
+import { storage } from '@libs/storage';
 
 // Atsumaru — https://atsu.moe
 // A manga/novel platform; this plugin covers its novel catalog
-// (2,669 titles). The catalog/search runs on a public Typesense
+// (4,390+ titles). The catalog/search runs on a public Typesense
 // collection; series details, chapter lists and chapter text come
 // from the site's JSON API:
 //   GET /collections/manga/documents/search?...&filter_by=medium:=Novel
 //   GET /api/manga/page?id=<id>              details + scanlation groups
 //   GET /api/manga/allChapters?mangaId=<id>  chapters across all groups
 //   GET /api/read/novelChapter?mangaId=<id>&chapterId=<id>  text
-// A novel can be carried by several scanlation groups; parseNovel
-// reads one group's set (the largest, so the book is most complete).
 
 const SITE = 'https://atsu.moe';
 const CDN = 'https://cdn.atsu.moe/static/';
 const QUERY_BY = 'title,englishTitle,otherNames,authors,acronyms';
-const FILTER = 'medium:=Novel && hidden:!=true';
+const BASE_FILTER = 'medium:=Novel && hidden:!=true';
 const PER_PAGE = 24;
 
 /**
@@ -27,6 +27,30 @@ const PER_PAGE = 24;
  * hostile payload, and parsing it would bill the reader's phone.
  */
 const MAX_RESPONSE_CHARS = 8000000;
+
+const GENRE_OPTIONS = [
+  { label: 'Action', value: 'Action' },
+  { label: 'Adventure', value: 'Adventure' },
+  { label: 'Comedy', value: 'Comedy' },
+  { label: 'Drama', value: 'Drama' },
+  { label: 'Fantasy', value: 'Fantasy' },
+  { label: 'Harem', value: 'Harem' },
+  { label: 'Historical', value: 'Historical' },
+  { label: 'Horror', value: 'Horror' },
+  { label: 'Martial Arts', value: 'Martial Arts' },
+  { label: 'Mature', value: 'Mature' },
+  { label: 'Mystery', value: 'Mystery' },
+  { label: 'Psychological', value: 'Psychological' },
+  { label: 'Romance', value: 'Romance' },
+  { label: 'School Life', value: 'School Life' },
+  { label: 'Sci-Fi', value: 'Sci-Fi' },
+  { label: 'Slice of Life', value: 'Slice of Life' },
+  { label: 'Supernatural', value: 'Supernatural' },
+  { label: 'Tragedy', value: 'Tragedy' },
+  { label: 'Wuxia', value: 'Wuxia' },
+  { label: 'Xianxia', value: 'Xianxia' },
+  { label: 'Xuanhuan', value: 'Xuanhuan' },
+];
 
 /**
  * Error with the HTTP status attached. Tooling (e.g. the repo's live
@@ -60,13 +84,88 @@ async function fetchJson(url: string, what: string): Promise<unknown> {
   return data;
 }
 
-function searchUrl(query: string, sortBy: string, pageNo: number): string {
+function readSwitch(key: string, defaultValue: boolean): boolean {
+  const val = storage.get(key);
+  if (val === undefined || val === null || val === '') return defaultValue;
+  return Boolean(val);
+}
+
+function readSelect(key: string, defaultValue: string): string {
+  const val = storage.get<string>(key);
+  return typeof val === 'string' && val.trim() ? val.trim() : defaultValue;
+}
+
+function extractPicker(
+  filters: unknown,
+  key: string,
+  fallback: string,
+): string {
+  if (!filters || typeof filters !== 'object') return fallback;
+  const raw = (filters as Record<string, unknown>)[key];
+  if (raw === null || raw === undefined) return fallback;
+  const value =
+    typeof raw === 'object' && 'value' in raw
+      ? (raw as { value: unknown }).value
+      : raw;
+  return typeof value === 'string' && value.trim() ? value.trim() : fallback;
+}
+
+/**
+ * Normalize CheckboxGroup payloads across LNReader and Kototoro 2.7.4
+ * (which sends a single selected tag as a plain string).
+ */
+function extractCheckboxList(filters: unknown, key: string): string[] {
+  if (!filters || typeof filters !== 'object') return [];
+  const raw = (filters as Record<string, unknown>)[key];
+  if (raw === null || raw === undefined) return [];
+  const value =
+    typeof raw === 'object' && 'value' in raw
+      ? (raw as { value: unknown }).value
+      : raw;
+  if (typeof value === 'string' && value.trim()) return [value.trim()];
+  if (Array.isArray(value)) {
+    return value.filter(
+      (v): v is string => typeof v === 'string' && !!v.trim(),
+    );
+  }
+  return [];
+}
+
+function escapeFilterValue(value: string): string {
+  return value.replace(/`/g, '');
+}
+
+function buildFilterBy(status?: string, genres: string[] = []): string {
+  const clauses = [BASE_FILTER];
+  if (!readSwitch('showAdult', false)) {
+    clauses.push('isAdult:=false');
+  }
+  if (readSwitch('officialOnly', false)) {
+    clauses.push('officialTranslation:=true');
+  }
+  const cleanStatus = (status || '').trim();
+  if (cleanStatus) {
+    clauses.push(`status:=\`${escapeFilterValue(cleanStatus)}\``);
+  }
+  for (const genre of genres) {
+    const clean = escapeFilterValue(genre.trim());
+    if (clean) clauses.push(`tags:=\`${clean}\``);
+  }
+  return clauses.join(' && ');
+}
+
+function searchUrl(
+  query: string,
+  sortBy: string,
+  pageNo: number,
+  filterBy: string,
+): string {
   return (
     `${SITE}/collections/manga/documents/search` +
     `?q=${encodeURIComponent(query)}` +
     `&query_by=${encodeURIComponent(QUERY_BY)}` +
     `&page=${pageNo}&per_page=${PER_PAGE}` +
-    `&filter_by=${encodeURIComponent(FILTER)}` +
+    `&filter_by=${encodeURIComponent(filterBy)}` +
     `&sort_by=${encodeURIComponent(sortBy)}`
   );
 }
@@ -88,7 +187,7 @@ type NovelCard = {
 };
 
 /** One Typesense search response (catalog listing or search results). */
-function parseNovelCards(data: unknown): NovelCard[] {
+function parseNovelCards(data: unknown, preferEnglish: boolean): NovelCard[] {
   const res = data as { hits?: SearchHit[] };
   if (!Array.isArray(res.hits)) {
     // An error payload or a changed shape must surface as a failure,
@@ -99,8 +198,11 @@ function parseNovelCards(data: unknown): NovelCard[] {
   for (const hit of res.hits) {
     const doc = (hit && hit.document) || {};
     if (typeof doc.id !== 'string' || !doc.id) continue;
+    const title = preferEnglish
+      ? String(doc.englishTitle || doc.title || doc.id)
+      : String(doc.title || doc.englishTitle || doc.id);
     cards.push({
-      name: String(doc.title || doc.englishTitle || doc.id),
+      name: title,
       path: doc.id,
       cover:
         typeof doc.poster === 'string' && doc.poster
@@ -111,15 +213,26 @@ function parseNovelCards(data: unknown): NovelCard[] {
   return cards;
 }
 
+type ScanlatorInfo = {
+  id: string;
+  name: string;
+  score: number;
+};
+
 type NovelDetails = {
   name: string;
   cover?: string;
   summary?: string;
+  author?: string;
   genres: string[];
+  tags: string[];
   /** Raw site status, e.g. "Ongoing" / "Completed". */
   statusRaw: string;
-  /** Scanlation group ids, in the site's own preference order. */
-  scanlatorIds: string[];
+  /** Scanlation groups in the site's own preference order. */
+  scanlators: ScanlatorInfo[];
+  views?: number;
+  totalChapterCount?: number;
+  readTime?: string | number;
 };
 
 type PageResponse = {
@@ -128,33 +241,67 @@ type PageResponse = {
     englishTitle?: string;
     synopsis?: string;
     status?: string;
+    authors?: (string | { name?: string })[];
     genres?: { name?: string }[];
-    scanlators?: { id?: string }[];
+    tags?: (string | { name?: string })[];
+    scanlators?: { id?: string; name?: string; score?: number }[];
     poster?: { image?: string };
+    views?: number;
+    totalChapterCount?: number;
+    distinctChapterCount?: number;
+    readTime?: string | number;
   };
 };
 
+function extractNameList(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  const out: string[] = [];
+  for (const item of list) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push(item.trim());
+    } else if (
+      item &&
+      typeof item === 'object' &&
+      typeof (item as { name?: unknown }).name === 'string'
+    ) {
+      const name = (item as { name: string }).name.trim();
+      if (name) out.push(name);
+    }
+  }
+  return out;
+}
+
 /** GET /api/manga/page — series details. */
-function parseNovelDetails(data: unknown): NovelDetails {
+function parseNovelDetails(
+  data: unknown,
+  preferEnglish: boolean,
+): NovelDetails {
   const page = (data as PageResponse).mangaPage;
   if (!page || typeof page !== 'object') {
     throw new Error('Novel response had an unexpected shape');
   }
-  const genres: string[] = [];
-  if (Array.isArray(page.genres)) {
-    for (const g of page.genres) {
-      if (g && typeof g.name === 'string' && g.name) genres.push(g.name);
-    }
-  }
-  const scanlatorIds: string[] = [];
+  const genres = extractNameList(page.genres);
+  const tags = extractNameList(page.tags);
+  const authors = extractNameList(page.authors);
+  const scanlators: ScanlatorInfo[] = [];
   if (Array.isArray(page.scanlators)) {
     for (const s of page.scanlators) {
-      if (s && typeof s.id === 'string' && s.id) scanlatorIds.push(s.id);
+      if (s && typeof s.id === 'string' && s.id) {
+        scanlators.push({
+          id: s.id,
+          name:
+            typeof s.name === 'string' && s.name.trim() ? s.name.trim() : '',
+          score: typeof s.score === 'number' ? s.score : 0,
+        });
+      }
     }
   }
   const poster = page.poster || {};
+  const name = preferEnglish
+    ? String(page.englishTitle || page.title || '')
+    : String(page.title || page.englishTitle || '');
   return {
-    name: String(page.title || page.englishTitle || ''),
+    name,
     cover:
       typeof poster.image === 'string' && poster.image
         ? CDN + poster.image
@@ -163,9 +310,22 @@ function parseNovelDetails(data: unknown): NovelDetails {
       typeof page.synopsis === 'string' && page.synopsis
         ? page.synopsis
         : undefined,
+    author: authors.length ? authors.join(', ') : undefined,
     genres,
+    tags,
     statusRaw: typeof page.status === 'string' ? page.status : '',
-    scanlatorIds,
+    scanlators,
+    views: typeof page.views === 'number' ? page.views : undefined,
+    totalChapterCount:
+      typeof page.distinctChapterCount === 'number'
+        ? page.distinctChapterCount
+        : typeof page.totalChapterCount === 'number'
+          ? page.totalChapterCount
+          : undefined,
+    readTime:
+      typeof page.readTime === 'string' || typeof page.readTime === 'number'
+        ? page.readTime
+        : undefined,
   };
 }
 
@@ -209,31 +369,46 @@ function parseAllChapters(data: unknown): ChapterEntry[] {
 }
 
 /**
- * Reduce the all-groups chapter dump to ONE group's set: the group with
- * the most chapters (ties broken by the site's own group order), sorted
- * ascending by chapter number, duplicates by number dropped.
+ * Select chapters according to the user's `groupSelection` setting:
+ * - `largest`: group with the most chapters (ties broken by site order)
+ * - `highest_score`: group with the highest site vote score
+ * - `all`: keep chapters from all groups combined (sorted ascending)
  */
 function chooseChapterSet(
   entries: ChapterEntry[],
-  preferredOrder: string[],
+  scanlators: ScanlatorInfo[],
+  mode: string,
 ): ChapterEntry[] {
+  if (mode === 'all') {
+    return entries.slice().sort((a, b) => a.number - b.number);
+  }
   const byGroup = new Map<string, ChapterEntry[]>();
   for (const e of entries) {
     const list = byGroup.get(e.scanId);
     if (list) list.push(e);
     else byGroup.set(e.scanId, [e]);
   }
+  const preferredOrder = scanlators.map(s => s.id);
+  const scoreById: Record<string, number> = {};
+  for (const s of scanlators) scoreById[s.id] = s.score;
+
   let best: ChapterEntry[] = [];
   let bestRank = Infinity;
+  let bestScore = -Infinity;
   byGroup.forEach((list, scanId) => {
     const idx = preferredOrder.indexOf(scanId);
     const rank = idx < 0 ? preferredOrder.length : idx;
-    if (
-      list.length > best.length ||
-      (list.length === best.length && rank < bestRank)
-    ) {
+    const score = scoreById[scanId] ?? -Infinity;
+    const isBetter =
+      mode === 'highest_score'
+        ? score > bestScore ||
+          (score === bestScore && list.length > best.length)
+        : list.length > best.length ||
+          (list.length === best.length && rank < bestRank);
+    if (isBetter) {
       best = list;
       bestRank = rank;
+      bestScore = score;
     }
   });
   const sorted = best.slice().sort((a, b) => a.number - b.number);
@@ -249,6 +424,12 @@ function chooseChapterSet(
 
 function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function formatCompactNumber(n: number): string {
+  if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'K';
+  return String(n);
 }
 
 /**
@@ -276,28 +457,105 @@ class Atsumaru implements Plugin.PluginBase {
   name = 'Atsumaru';
   icon = 'src/en/atsumaru/icon.png';
   site = 'https://atsu.moe';
-  version = '1.0.1';
+  version = '1.1.0';
+
+  pluginSettings = {
+    showAdult: {
+      value: false,
+      label: 'Show adult (18+) novels',
+      type: 'Switch',
+    },
+    officialOnly: {
+      value: false,
+      label: 'Show official translations only',
+      type: 'Switch',
+    },
+    preferEnglishTitle: {
+      value: false,
+      label: 'Prefer English title',
+      type: 'Switch',
+    },
+    groupSelection: {
+      value: 'largest',
+      label: 'Chapter scanlation group',
+      type: 'Select',
+      options: [
+        { label: 'Most chapters', value: 'largest' },
+        { label: 'Highest voted', value: 'highest_score' },
+        { label: 'All groups combined', value: 'all' },
+      ],
+    },
+    includeTags: {
+      value: true,
+      label: 'Include detailed tags in genres',
+      type: 'Switch',
+    },
+    showStats: {
+      value: true,
+      label: 'Show novel statistics (views, chapters, read time)',
+      type: 'Switch',
+    },
+  };
+
+  filters = {
+    sort: {
+      type: FilterTypes.Picker,
+      label: 'Sort By',
+      value: 'views:desc',
+      options: [
+        { label: 'Most Viewed', value: 'views:desc' },
+        { label: 'Recently Added', value: 'dateAdded:desc' },
+        { label: 'Most Chapters', value: 'chapterCount:desc' },
+        { label: 'Release Year', value: 'year:desc' },
+        { label: 'Title (A-Z)', value: 'title:asc' },
+      ],
+    },
+    status: {
+      type: FilterTypes.Picker,
+      label: 'Status',
+      value: '',
+      options: [
+        { label: 'All', value: '' },
+        { label: 'Ongoing', value: 'Ongoing' },
+        { label: 'Completed', value: 'Completed' },
+        { label: 'Hiatus', value: 'Hiatus' },
+        { label: 'Cancelled', value: 'Cancelled' },
+      ],
+    },
+    genres: {
+      type: FilterTypes.CheckboxGroup,
+      label: 'Genres',
+      value: [],
+      options: GENRE_OPTIONS,
+    },
+  } satisfies Filters;
 
   async popularNovels(
     pageNo: number,
-    options: Plugin.PopularNovelsOptions,
+    options: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
     const sortBy =
-      options && options.showLatestNovels ? 'dateAdded:desc' : 'views:desc';
+      options && options.showLatestNovels
+        ? 'dateAdded:desc'
+        : extractPicker(options?.filters, 'sort', 'views:desc');
+    const status = extractPicker(options?.filters, 'status', '');
+    const genres = extractCheckboxList(options?.filters, 'genres');
     const data = await fetchJson(
-      searchUrl('*', sortBy, pageNo),
+      searchUrl('*', sortBy, pageNo, buildFilterBy(status, genres)),
       'Failed to load popular novels',
     );
-    return parseNovelCards(data);
+    return parseNovelCards(data, readSwitch('preferEnglishTitle', false));
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const id = novelPath.replace(/^\/+|\/+$/g, '');
+    const preferEnglish = readSwitch('preferEnglishTitle', false);
     const details = parseNovelDetails(
       await fetchJson(
         `${SITE}/api/manga/page?id=${encodeURIComponent(id)}`,
         'Failed to load novel',
       ),
+      preferEnglish,
     );
     if (!details.name) {
       throw new Error('Could not load the novel ' + novelPath);
@@ -308,12 +566,23 @@ class Atsumaru implements Plugin.PluginBase {
         'Failed to load chapter list',
       ),
     );
-    const set = chooseChapterSet(all, details.scanlatorIds);
-    const chapters: Plugin.ChapterItem[] = set.map(e => ({
-      name: e.title,
-      path: `${id}/${e.id}`,
-      chapterNumber: e.number,
-    }));
+    const groupMode = readSelect('groupSelection', 'largest');
+    const scanNameById: Record<string, string> = {};
+    for (const s of details.scanlators) {
+      if (s.name) scanNameById[s.id] = s.name;
+    }
+    const set = chooseChapterSet(all, details.scanlators, groupMode);
+    const chapters: Plugin.ChapterItem[] = set.map(e => {
+      const scanlator = scanNameById[e.scanId];
+      const item: Plugin.ChapterItem = {
+        name: e.title,
+        path: `${id}/${e.id}`,
+        chapterNumber: e.number,
+      };
+      if (scanlator) item.scanlator = scanlator;
+      return item;
+    });
+
     const raw = details.statusRaw.toLowerCase();
     const status =
       details.statusRaw === 'Completed'
@@ -325,15 +594,56 @@ class Atsumaru implements Plugin.PluginBase {
             : raw.indexOf('cancel') >= 0
               ? NovelStatus.Cancelled
               : NovelStatus.Unknown;
-    return {
+
+    const combinedGenres: string[] = [];
+    const seenGenres = new Set<string>();
+    const pushUnique = (g: string) => {
+      const key = g.toLowerCase();
+      if (!seenGenres.has(key)) {
+        seenGenres.add(key);
+        combinedGenres.push(g);
+      }
+    };
+    details.genres.forEach(pushUnique);
+    if (readSwitch('includeTags', true)) {
+      details.tags.forEach(pushUnique);
+    }
+
+    const novel: Plugin.SourceNovel = {
       path: novelPath,
       name: details.name,
       cover: details.cover,
+      author: details.author,
       summary: details.summary,
-      genres: details.genres.length ? details.genres.join(', ') : undefined,
+      genres: combinedGenres.length ? combinedGenres.join(', ') : undefined,
       status,
       chapters,
     };
+
+    if (readSwitch('showStats', true)) {
+      const info: { label: string; value: string }[] = [];
+      if (typeof details.views === 'number' && details.views > 0) {
+        info.push({
+          label: 'Views',
+          value: formatCompactNumber(details.views),
+        });
+      }
+      if (
+        typeof details.totalChapterCount === 'number' &&
+        details.totalChapterCount > 0
+      ) {
+        info.push({
+          label: 'Chapters',
+          value: String(details.totalChapterCount),
+        });
+      }
+      if (details.readTime !== undefined && String(details.readTime).trim()) {
+        info.push({ label: 'Read Time', value: String(details.readTime) });
+      }
+      if (info.length) novel.info = info;
+    }
+
+    return novel;
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
@@ -358,10 +668,10 @@ class Atsumaru implements Plugin.PluginBase {
     pageNo: number,
   ): Promise<Plugin.NovelItem[]> {
     const data = await fetchJson(
-      searchUrl(searchTerm, 'views:desc', pageNo),
+      searchUrl(searchTerm, 'views:desc', pageNo, buildFilterBy()),
       'Failed to search novels',
     );
-    return parseNovelCards(data);
+    return parseNovelCards(data, readSwitch('preferEnglishTitle', false));
   }
 
   resolveUrl = (path: string) => {

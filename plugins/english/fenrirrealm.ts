@@ -976,7 +976,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   name = 'Fenrir Realm';
   icon = 'src/en/fenrirrealm/icon.png';
   site = 'https://fenrirealm.com';
-  version = '1.2.3';
+  version = '1.3.0';
   imageRequestInit?: Plugin.ImageRequestInit | undefined = undefined;
 
   private cachedReadToken: CachedReadToken | null = null;
@@ -985,14 +985,63 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   private consecutiveMint403 = 0;
   private mintCooldownUntil = 0;
 
-  hideLocked = storage.get('hideLocked');
   pluginSettings = {
     hideLocked: {
-      value: '',
+      value: false,
       label: 'Hide locked chapters',
       type: 'Switch',
     },
+    showAdult: {
+      value: false,
+      label: 'Show adult / 18+ novels',
+      type: 'Switch',
+    },
+    showLockedPrice: {
+      value: true,
+      label: 'Show coin price on locked chapters',
+      type: 'Switch',
+    },
+    showVolumeInTitle: {
+      value: true,
+      label: 'Include volume prefix in chapter titles',
+      type: 'Switch',
+    },
   };
+
+  private readSwitch(key: string, defaultValue: boolean): boolean {
+    const val = storage.get(key);
+    if (val === undefined || val === null || val === '') return defaultValue;
+    return Boolean(val);
+  }
+
+  private hasAdultGenre(novel: APINovel): boolean {
+    const adultNames = ['adult', 'mature', 'smut', 'ecchi', '18+', 'r18'];
+    return (novel.genres || []).some(g =>
+      adultNames.includes((g?.name || '').trim().toLowerCase()),
+    );
+  }
+
+  private extractGenreList(raw: unknown): string[] {
+    const value =
+      raw && typeof raw === 'object' && 'value' in raw
+        ? (raw as { value: unknown }).value
+        : raw;
+    if (typeof value === 'string' && value.trim()) return [value.trim()];
+    if (Array.isArray(value)) {
+      return value.filter(
+        (v): v is string => typeof v === 'string' && !!v.trim(),
+      );
+    }
+    return [];
+  }
+
+  private extractPickerValue(raw: unknown, fallback: string): string {
+    const value =
+      raw && typeof raw === 'object' && 'value' in raw
+        ? (raw as { value: unknown }).value
+        : raw;
+    return typeof value === 'string' ? value.trim() : fallback;
+  }
 
   //flag indicates whether access to LocalStorage, SesesionStorage is required.
   webStorageUtilized?: boolean;
@@ -1364,15 +1413,25 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       filters,
     }: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
+    const sortValue = showLatestNovels
+      ? 'latest'
+      : this.extractPickerValue(filters?.sort, 'popular') || 'popular';
+    const statusValue = this.extractPickerValue(filters?.status, '');
+    const typeValue = this.extractPickerValue(filters?.type, '');
+    const genreIds = this.extractGenreList(filters?.genres);
+
     const params = new URLSearchParams({
       page: pageNo.toString(),
       per_page: '20',
-      sort: showLatestNovels ? 'latest' : filters.sort.value,
+      sort: sortValue,
     });
-    if (filters.status.value) {
-      params.append('statuses[]', filters.status.value);
+    if (statusValue) {
+      params.append('statuses[]', statusValue);
     }
-    filters.genres.value.forEach(g => params.append('genres[]', g));
+    if (typeValue) {
+      params.append('type', typeValue);
+    }
+    genreIds.forEach(g => params.append('genres[]', g));
 
     const res = await fetchApi(
       `${this.site}/api/new/v2/series?${params.toString()}`,
@@ -1391,7 +1450,13 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       });
     });
 
-    return (res.data || []).map((r: APINovel) => this.parseNovelFromApi(r));
+    const showAdult = this.readSwitch('showAdult', false);
+    const adultGenreIds = ['2', '6', '14', '27']; // Adult, Ecchi, Mature, Smut
+    const allowAdult =
+      showAdult || genreIds.some(g => adultGenreIds.includes(g));
+    return (res.data || [])
+      .filter((r: APINovel) => allowAdult || !this.hasAdultGenre(r))
+      .map((r: APINovel) => this.parseNovelFromApi(r));
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
@@ -1465,8 +1530,11 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     };
 
     let chapters = rawChapters;
+    const hideLocked = this.readSwitch('hideLocked', false);
+    const showLockedPrice = this.readSwitch('showLockedPrice', true);
+    const showVolumeInTitle = this.readSwitch('showVolumeInTitle', true);
 
-    if (this.hideLocked) {
+    if (hideLocked) {
       chapters = chapters.filter((c: APIChapter) => !c.locked?.price);
     }
 
@@ -1479,10 +1547,19 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
           (c.slug || 'chapter-' + c.number);
         const resolvedPath = normalizeSlugPath(rawPath);
         const chapterTarget = c.uuid || c.id;
+        const lockPrefix = c.locked?.price
+          ? showLockedPrice
+            ? `🔒 [${c.locked.price}c] `
+            : '🔒 '
+          : '';
+        const volPrefix =
+          showVolumeInTitle && c.group?.index != null
+            ? 'Vol ' + c.group.index + ' '
+            : '';
         return {
           name:
-            (c.locked?.price ? '🔒 ' : '') +
-            (c.group?.index == null ? '' : 'Vol ' + c.group?.index + ' ') +
+            lockPrefix +
+            volPrefix +
             'Chapter ' +
             c.number +
             (c.title && c.title.trim() != 'Chapter ' + c.number
@@ -1793,9 +1870,10 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       }
     }
 
-    return (res.data || []).map((novel: APINovel) =>
-      this.parseNovelFromApi(novel),
-    );
+    const showAdult = this.readSwitch('showAdult', false);
+    return (res.data || [])
+      .filter((novel: APINovel) => showAdult || !this.hasAdultGenre(novel))
+      .map((novel: APINovel) => this.parseNovelFromApi(novel));
   }
 
   parseNovelFromApi(apiData: APINovel) {
@@ -1815,6 +1893,18 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   }
 
   filters = {
+    type: {
+      type: FilterTypes.Picker,
+      label: 'Type',
+      value: '',
+      options: [
+        { label: 'All', value: '' },
+        { label: 'Novel', value: 'novel' },
+        { label: 'Web Novel', value: 'web_novel' },
+        { label: 'Light Novel', value: 'light_novel' },
+        { label: 'Original Novel', value: 'original_novel' },
+      ],
+    },
     status: {
       type: FilterTypes.Picker,
       label: 'Status',
