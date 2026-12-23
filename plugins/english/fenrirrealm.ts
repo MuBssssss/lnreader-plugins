@@ -977,12 +977,13 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   name = 'Fenrir Realm';
   icon = 'src/en/fenrirrealm/icon.png';
   site = 'https://fenrirealm.com';
-  version = '1.3.1';
+  version = '1.3.2';
   imageRequestInit?: Plugin.ImageRequestInit | undefined = undefined;
 
   private cachedReadToken: CachedReadToken | null = null;
   private lastMintRefusal: Response | null = null;
   private readTokenGetUnsupported = false;
+  private webviewUnsupported = false;
   private consecutiveMint403 = 0;
   private mintCooldownUntil = 0;
 
@@ -1193,9 +1194,20 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   }
 
   private hasFetchViaWebview(): boolean {
+    if (this.webviewUnsupported) return false;
     const fetchViaWebview = (fetchLib as { fetchViaWebview?: unknown })
       .fetchViaWebview;
-    return typeof fetchViaWebview === 'function';
+    if (typeof fetchViaWebview !== 'function') return false;
+    try {
+      const src = Function.prototype.toString.call(fetchViaWebview);
+      if (/not supported in kototoro/i.test(src)) {
+        this.webviewUnsupported = true;
+        return false;
+      }
+    } catch {
+      // ignore
+    }
+    return true;
   }
 
   private canAttemptMint(
@@ -1666,6 +1678,9 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   private async fetchChapterViaWebview(
     chapterPath: string,
   ): Promise<string | null> {
+    if (!this.hasFetchViaWebview()) {
+      return null;
+    }
     const fetchViaWebview = (
       fetchLib as {
         fetchViaWebview?: (
@@ -1697,7 +1712,13 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
         return extracted;
       }
       return null;
-    } catch {
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        /not supported in kototoro/i.test(err.message)
+      ) {
+        this.webviewUnsupported = true;
+      }
       return null;
     }
   }
