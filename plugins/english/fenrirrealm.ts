@@ -19,6 +19,7 @@ const FRAG_SALT_V2 = 'fr-frag-v2';
 const AES_GCM_IV_LENGTH = 12;
 const AES_GCM_TAG_LENGTH = 16;
 const MINT_403_COOLDOWN_MS = 2 * 60 * 1000;
+const STORED_READ_TOKEN_KEY = '__fr_read_token';
 
 const BASE64_CHARS =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -976,7 +977,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   name = 'Fenrir Realm';
   icon = 'src/en/fenrirrealm/icon.png';
   site = 'https://fenrirealm.com';
-  version = '1.3.0';
+  version = '1.3.1';
   imageRequestInit?: Plugin.ImageRequestInit | undefined = undefined;
 
   private cachedReadToken: CachedReadToken | null = null;
@@ -1006,7 +1007,28 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       label: 'Include volume prefix in chapter titles',
       type: 'Switch',
     },
+    readToken: {
+      value: '',
+      label:
+        'Read token (optional fr_read cookie — usually leave empty and verify once in Kototoro browser)',
+      type: 'Text',
+    },
   };
+
+  private readManualToken(): string {
+    const raw = storage.get('readToken');
+    if (typeof raw !== 'string') return '';
+    let trimmed = raw.trim();
+    if (!trimmed) return '';
+    if (trimmed.toLowerCase().startsWith('fr_read=')) {
+      trimmed = trimmed.slice('fr_read='.length);
+    }
+    const semi = trimmed.indexOf(';');
+    if (semi !== -1) {
+      trimmed = trimmed.slice(0, semi);
+    }
+    return trimmed.trim();
+  }
 
   private readSwitch(key: string, defaultValue: boolean): boolean {
     const val = storage.get(key);
@@ -1046,6 +1068,15 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   //flag indicates whether access to LocalStorage, SesesionStorage is required.
   webStorageUtilized?: boolean;
 
+  private clearCachedReadToken(): void {
+    this.cachedReadToken = null;
+    try {
+      storage.delete(STORED_READ_TOKEN_KEY);
+    } catch {
+      // ignore if host storage is read-only
+    }
+  }
+
   private setCachedReadToken(token: string, expiresAt?: number | null): void {
     if (!token) return;
     const parsed = parseReadTokenPayload(token);
@@ -1061,12 +1092,49 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       expiresAt: resolvedExp,
       cid: parsed.cid !== null ? parsed.cid : null,
     };
+    try {
+      storage.set(
+        STORED_READ_TOKEN_KEY,
+        this.cachedReadToken,
+        this.cachedReadToken.expiresAt * 1000,
+      );
+    } catch {
+      // ignore if host storage is read-only
+    }
   }
 
   private getActiveTokenValue(): string | null {
+    const manual = this.readManualToken();
+    if (manual) {
+      const parsed = parseReadTokenPayload(manual);
+      const resolvedExp =
+        parsed.exp !== null ? parsed.exp : Math.floor(Date.now() / 1000) + 300;
+      this.cachedReadToken = {
+        value: manual,
+        vid: parsed.vid,
+        expiresAt: resolvedExp,
+        cid: parsed.cid !== null ? parsed.cid : null,
+      };
+      return manual;
+    }
+    if (!this.cachedReadToken) {
+      try {
+        const stored = storage.get<CachedReadToken>(STORED_READ_TOKEN_KEY);
+        if (
+          stored &&
+          typeof stored.value === 'string' &&
+          stored.value.trim() &&
+          typeof stored.expiresAt === 'number'
+        ) {
+          this.cachedReadToken = stored;
+        }
+      } catch {
+        // ignore storage read failures
+      }
+    }
     if (!this.cachedReadToken) return null;
     if (this.cachedReadToken.expiresAt * 1000 - Date.now() < 5000) {
-      this.cachedReadToken = null;
+      this.clearCachedReadToken();
       return null;
     }
     return this.cachedReadToken.value;
@@ -1214,7 +1282,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       const activeToken = this.getActiveTokenValue();
       let data = await requestMint(activeToken);
       if (!data && activeToken) {
-        this.cachedReadToken = null;
+        this.clearCachedReadToken();
         data = await requestMint(null);
       }
       if (data) {
@@ -1224,7 +1292,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
         this.setCachedReadToken(data.token, data.expires_at);
         return true;
       }
-      this.cachedReadToken = null;
+      this.clearCachedReadToken();
       if (this.lastMintRefusal?.status === 403 && this.hasFetchViaWebview()) {
         this.consecutiveMint403++;
         if (this.consecutiveMint403 >= 2) {
@@ -1239,7 +1307,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
 
   private verifyInWebViewError(refusal?: Response | null): Error {
     const error: Error & { status?: number; response?: Response } = new Error(
-      'Chapter is protected by Cloudflare Turnstile. Please open this chapter in WebView to verify and try again.',
+      "Fenrir Realm requires browser verification (Cloudflare Turnstile). Open this chapter in Kototoro's browser (⋮ → Open in browser), wait until the chapter text loads, then return and reload — or paste your fr_read cookie in Fenrir Realm plugin settings.",
     );
     if (refusal && !refusal.ok) {
       error.status = refusal.status;
@@ -1654,22 +1722,14 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     let apiUrl = chapterId
       ? `${this.site}/api/new/v2/chapters/${chapterId}`
       : `${this.site}/api/new/v2/series/${slugPath}`;
-    const initialCid =
-      chapterId && /^\d+$/.test(chapterId) ? parseInt(chapterId, 10) : null;
+    const hadActiveToken = this.getActiveTokenValue() !== null;
+    const attemptedMintTarget: string | null | undefined = undefined;
+    const initialMintRefused403 = false;
 
-    let attemptedMintTarget: string | null | undefined;
-    let initialMintRefused403 = false;
-    if (
-      this.getCachedReadToken(initialCid) === null &&
-      Date.now() >= this.mintCooldownUntil
-    ) {
-      attemptedMintTarget = chapterId || null;
-      const minted = await this.mintReadToken(attemptedMintTarget);
-      if (!minted && this.lastMintRefusal?.status === 403) {
-        initialMintRefused403 = true;
-      }
-    }
-
+    // Fetch the chapter endpoint FIRST without blindly calling POST /api/read-token.
+    // On hosts like Kototoro v2.7.4, any 403 with a cf-ray header from /api/read-token
+    // latches pendingFatalException and aborts the whole chapter load with
+    // "Protected by CloudFlare" even if the browser cookie jar already has fr_read.
     let res = await fetchApi(apiUrl, { headers: this.buildChapterHeaders() });
 
     if (!res.ok && res.status === 404) {
@@ -1712,7 +1772,11 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     this.captureReadTokenHeader(res);
 
     if (res.status === 403) {
-      if (!initialMintRefused403 && Date.now() >= this.mintCooldownUntil) {
+      if (
+        (hadActiveToken || this.hasFetchViaWebview()) &&
+        !initialMintRefused403 &&
+        Date.now() >= this.mintCooldownUntil
+      ) {
         const retryRes = await this.remintAndRefetch(apiUrl, chapterId || null);
         if (retryRes) {
           res = retryRes;
@@ -1746,8 +1810,14 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
           );
         }
 
+        const serverRequestedRemint = Boolean(
+          json.remint_chapter_uuid || json.remint_chapter_id,
+        );
         const remintTarget = this.resolveRemintTarget(json, chapterId);
         if (
+          (serverRequestedRemint ||
+            hadActiveToken ||
+            this.hasFetchViaWebview()) &&
           this.canAttemptMint(
             remintTarget,
             attemptedMintTarget,
@@ -1802,7 +1872,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       }
 
       if (json.content_format === 'locked') {
-        this.cachedReadToken = null;
+        this.clearCachedReadToken();
         return this.fetchViaWebviewOrThrow(chapterPath, this.lastMintRefusal);
       }
 
